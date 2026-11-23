@@ -25,6 +25,9 @@ CHROME_PATHS = (
 )
 
 
+PROFILE_DIR = Path(tempfile.gettempdir()) / "integracao-reconhecimento-face-api-profile"
+
+
 class FaceApiWorker:
     def __init__(self):
         if not FACE_API_JS.is_file() or not all((MODELS / file).is_file() for file in MODEL_FILES):
@@ -42,6 +45,17 @@ class FaceApiWorker:
         self.server_thread = None
         self.browser = None
         self.profile = None
+        self._assets = {
+            "/": ((ROOT / "face_api_worker.html").read_bytes(), "text/html; charset=utf-8"),
+            "/face-api.js": (FACE_API_JS.read_bytes(), "text/javascript; charset=utf-8"),
+            **{
+                f"/models/{name}": (
+                    (MODELS / name).read_bytes(),
+                    "application/json" if name.endswith(".json") else "application/octet-stream",
+                )
+                for name in MODEL_FILES
+            },
+        }
 
     def start(self):
         worker = self
@@ -60,13 +74,11 @@ class FaceApiWorker:
 
             def do_GET(self):
                 path = urlsplit(self.path).path
-                if path == "/":
-                    self.send_bytes((ROOT / "face_api_worker.html").read_bytes(), "text/html; charset=utf-8")
-                elif path == "/face-api.js":
-                    self.send_bytes(FACE_API_JS.read_bytes(), "text/javascript; charset=utf-8")
-                elif path.startswith("/models/") and path[8:] in MODEL_FILES:
-                    file = MODELS / path[8:]
-                    self.send_bytes(file.read_bytes(), "application/json" if file.suffix == ".json" else "application/octet-stream")
+                if path in worker._assets:
+                    body, content_type = worker._assets[path]
+                    self.send_bytes(body, content_type)
+                elif path == "/favicon.ico":
+                    self.send_bytes(b"", "image/x-icon", 204)
                 elif path == "/frame":
                     with worker.lock:
                         frame, sequence = worker.frame, worker.sequence
@@ -105,14 +117,21 @@ class FaceApiWorker:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
-        self.profile = tempfile.TemporaryDirectory(prefix="face-api-worker-")
+        try:
+            PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            profile_path = str(PROFILE_DIR)
+        except OSError:
+            self.profile = tempfile.TemporaryDirectory(prefix="face-api-worker-")
+            profile_path = self.profile.name
         url = f"http://127.0.0.1:{self.server.server_port}/"
         flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
         try:
             self.browser = subprocess.Popen([
                 str(self.browser_path), "--headless=new", "--no-first-run", "--no-default-browser-check",
                 "--disable-extensions", "--disable-background-networking",
-                f"--user-data-dir={self.profile.name}", url,
+                "--disable-sync", "--disable-component-update", "--disable-default-apps",
+                "--metrics-recording-only",
+                f"--user-data-dir={profile_path}", url,
             ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
         except OSError:
             self.close()

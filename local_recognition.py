@@ -1,5 +1,6 @@
 """Janela OpenCV local com descritores face-api do cadastro web e liberação da sala."""
 import math
+import sys
 import threading
 import time
 
@@ -49,11 +50,11 @@ class WebReferenceCache:
                 self.status = "Integração indisponível; usando referências anteriores" if self.references else "Integração indisponível; sem referências"
 
     def start(self):
-        self.refresh()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
     def _loop(self):
+        self.refresh()
         while not self.stop.wait(self.interval):
             self.refresh()
 
@@ -132,17 +133,28 @@ class AccessController:
                 self.busy = False
 
 
+def _open_camera(camera_index):
+    if sys.platform == "win32":
+        camera = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+        if camera.isOpened():
+            return camera
+        camera.release()
+    camera = cv2.VideoCapture(camera_index)
+    if not camera.isOpened():
+        camera.release()
+        raise RuntimeError(f"Câmera {camera_index} indisponível. Verifique índice e permissões.")
+    return camera
+
+
 def recognize(database_url, sala_id, camera_index=0):
     cache = WebReferenceCache(database_url)
-    cache.start()
     access = AccessController(database_url, sala_id)
     worker = FaceApiWorker()
     camera = None
     try:
         worker.start()
-        camera = cv2.VideoCapture(camera_index)
-        if not camera.isOpened():
-            raise RuntimeError(f"Câmera {camera_index} indisponível. Verifique índice e permissões.")
+        cache.start()
+        camera = _open_camera(camera_index)
         print("Reconhecimento local iniciado. Pressione q para sair.")
         last_submit = 0
         last_sequence = None
@@ -156,20 +168,18 @@ def recognize(database_url, sala_id, camera_index=0):
                 if encoded:
                     worker.submit(jpeg.tobytes())
                 last_submit = now
-            ready, error, result = worker.snapshot()
+            display = cv2.flip(frame, 1)
+            _, error, result = worker.snapshot()
             with cache.lock:
                 references = cache.references
-                status = cache.status
             if error:
                 raise RuntimeError(f"Falha no processamento face-api: {error}")
-            label_status = "Processando face-api" if ready else "Carregando modelos face-api"
-            cv2.putText(frame, label_status, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 180, 255), 1)
-            cv2.putText(frame, status[:90], (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 180, 255), 1)
             if result and references:
                 # Decide o acesso só uma vez por resultado novo do face-api.
                 new_result = result.get("sequence") != last_sequence
                 last_sequence = result.get("sequence")
                 known, unknown = [], False
+                frame_width = display.shape[1]
                 for face in result.get("faces", []):
                     box = face.get("box", {})
                     x, y, w, h = (int(box.get(key, 0)) for key in ("x", "y", "width", "height"))
@@ -180,22 +190,21 @@ def recognize(database_url, sala_id, camera_index=0):
                         unknown = True
                     label = found[0]["nome"] if found else "Desconhecido"
                     color = VERDE if found else VERMELHO
-                    cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
-                    cv2.putText(frame, label, (x, max(y - 8, 70)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                    mirrored_x = frame_width - x - w
+                    cv2.rectangle(display, (mirrored_x, y), (mirrored_x + w, y + h), color, 2)
+                    cv2.putText(display, label, (max(mirrored_x, 5), max(y - 8, 25)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
                 if new_result:
                     if known:
                         access.request(min(known, key=lambda item: item[1])[0])
                     elif unknown:
                         access.deny_unknown()
-            elif not references:
-                cv2.putText(frame, "Sem referencias faciais", (10, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 180, 255), 2)
             message = access.current_message()
             if message:
                 text, color = message
-                height = frame.shape[0]
-                cv2.rectangle(frame, (0, height - 40), (frame.shape[1], height), color, -1)
-                cv2.putText(frame, text[:70], (10, height - 13), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
-            cv2.imshow("Reconhecimento facial", frame)
+                height = display.shape[0]
+                cv2.rectangle(display, (0, height - 40), (display.shape[1], height), color, -1)
+                cv2.putText(display, text[:70], (10, height - 13), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+            cv2.imshow("Reconhecimento facial", display)
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
     finally:
