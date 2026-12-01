@@ -9,8 +9,8 @@ from core import Teacher, identify, validate_vectors
 from core import MODEL_ID
 from data import PostgresStore, parse_reference_rows, fetch_web_references
 from main import ReferenceCache, open_camera
-from data import registrar_acesso
-from local_recognition import AccessController, match_teacher
+from data import fetch_active_reservations, registrar_acesso
+from local_recognition import AccessController, ReadyBanner, ReservationMonitor, match_teacher
 
 
 def unit(index):
@@ -166,6 +166,75 @@ class IntegrationTests(unittest.TestCase):
         unknown = AccessController("url", "sala", clock=lambda: 0.0)
         unknown.deny_unknown()
         self.assertEqual(unknown.current_message()[0], "Acesso facial negado")
+
+    def test_fetch_active_reservations_read_only(self):
+        sala = str(uuid.uuid4())
+        connection = MagicMock()
+        cursor = connection.__enter__.return_value.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = [("res-1", self.id, "RESERVA_ATIVA")]
+        fake = types.SimpleNamespace(connect=MagicMock(return_value=connection), Error=Exception)
+        with patch.dict(sys.modules, {"psycopg": fake}):
+            active = fetch_active_reservations("postgresql://example", sala)
+        self.assertEqual(active, (("res-1", self.id, "RESERVA_ATIVA"),))
+        self.assertIn("default_transaction_read_only=on", fake.connect.call_args.kwargs["options"])
+
+    def test_controle_de_acesso_negado_reavalia_rapido_e_reseta(self):
+        now = [100.0]
+        responses = [(False, "SEM_RESERVA"), (False, "SEM_RESERVA"), (True, "EM_USO")]
+        def registrar(_url, _sala, _professor):
+            return responses.pop(0)
+        access = AccessController(
+            "url", "sala", cooldown=15.0, denied_cooldown=3.0,
+            registrar=registrar, clock=lambda: now[0],
+        )
+        teacher = {"id": self.id, "nome": "Professor Teste"}
+        self.assertTrue(access.request(teacher, background=False))
+        self.assertIn("sem reserva", access.current_message()[0])
+        now[0] += 2.0
+        self.assertFalse(access.request(teacher, background=False))
+        now[0] += 1.0
+        self.assertTrue(access.request(teacher, background=False))
+        # Reset imediato (ex.: reserva entrou no horário) libera nova consulta sem esperar 3s.
+        access.reset_cooldown()
+        self.assertTrue(access.request(teacher, background=False))
+        self.assertIn("Sala liberada", access.current_message()[0])
+
+    def test_reservation_monitor_dispara_callback_ao_mudar(self):
+        snapshots = [
+            (),
+            (),
+            (("res-1", self.id, "RESERVA_ATIVA"),),
+            (("res-1", self.id, "RESERVA_ATIVA"),),
+            RuntimeError("offline"),
+            (("res-1", self.id, "EM_USO"),),
+        ]
+        changes = []
+        def fetcher(_url, _sala):
+            item = snapshots.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        monitor = ReservationMonitor("url", str(uuid.uuid4()), on_change=lambda: changes.append(True), fetcher=fetcher)
+        self.assertFalse(monitor.refresh())  # carga inicial não dispara mudança
+        self.assertFalse(monitor.refresh())  # sem mudança
+        self.assertTrue(monitor.refresh())   # reserva entrou no horário
+        self.assertFalse(monitor.refresh())  # mesma reserva
+        self.assertFalse(monitor.refresh())  # erro transitório ignorado
+        self.assertTrue(monitor.refresh())   # status mudou para EM_USO
+        self.assertEqual(len(changes), 2)
+
+    def test_ready_banner_exibe_pronto_por_3_segundos(self):
+        now = [10.0]
+        banner = ReadyBanner(duration=3.0, clock=lambda: now[0])
+        self.assertFalse(banner.visible())
+        self.assertFalse(banner.update(False))
+        self.assertTrue(banner.update(True))
+        self.assertTrue(banner.visible())
+        self.assertFalse(banner.update(True))  # disparo único
+        now[0] += 2.9
+        self.assertTrue(banner.visible())
+        now[0] += 0.2
+        self.assertFalse(banner.visible())
 
 
 if __name__ == "__main__":

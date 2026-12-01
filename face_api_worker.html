@@ -54,33 +54,43 @@ async function main() {
 
   let lastSequence = -1;
   for (;;) {
-    const response = await fetch("/frame", {cache: "no-store"}).catch(() => null);
-    if (!response || response.status !== 200) {
+    let canvas = null;
+    try {
+      const response = await fetch("/frame", {cache: "no-store"}).catch(() => null);
+      if (!response || response.status !== 200) {
+        await sleep(100);
+        continue;
+      }
+      const sequence = Number(response.headers.get("X-Frame-Sequence"));
+      if (sequence === lastSequence) {
+        await sleep(50);
+        continue;
+      }
+      lastSequence = sequence;
+      canvas = await loadImage(await response.blob());
+      const detections = await faceapi
+        .detectAllFaces(canvas, options)
+        .withFaceLandmarks()
+        .withFaceDescriptors();
+      const faces = detections.slice(0, 10).map((d) => ({
+        box: {
+          x: d.detection.box.x,
+          y: d.detection.box.y,
+          width: d.detection.box.width,
+          height: d.detection.box.height,
+        },
+        score: d.detection.score,
+        descriptor: Array.from(d.descriptor),
+      }));
+      await post("/result", {sequence, faces});
+    } catch (_) {
       await sleep(100);
-      continue;
+    } finally {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
     }
-    const sequence = Number(response.headers.get("X-Frame-Sequence"));
-    if (sequence === lastSequence) {
-      await sleep(50);
-      continue;
-    }
-    lastSequence = sequence;
-    const canvas = await loadImage(await response.blob());
-    const detections = await faceapi
-      .detectAllFaces(canvas, options)
-      .withFaceLandmarks()
-      .withFaceDescriptors();
-    const faces = detections.slice(0, 10).map((d) => ({
-      box: {
-        x: d.detection.box.x,
-        y: d.detection.box.y,
-        width: d.detection.box.width,
-        height: d.detection.box.height,
-      },
-      score: d.detection.score,
-      descriptor: Array.from(d.descriptor),
-    }));
-    await post("/result", {sequence, faces});
   }
 }
 

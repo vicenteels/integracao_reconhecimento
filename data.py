@@ -110,6 +110,28 @@ class PostgresStore:
             raise RuntimeError("Não foi possível gravar referências SFace; confira a tabela e as permissões.") from None
 
 
+def fetch_active_reservations(database_url, sala_id):
+    """Retorna as reservas vigentes (RESERVA_ATIVA ou EM_USO) da sala em transação somente leitura."""
+    if not database_url:
+        raise RuntimeError("DATABASE_URL não configurada.")
+    sala_id = teacher_id(sala_id)
+    import psycopg
+    try:
+        with psycopg.connect(database_url, connect_timeout=5, options="-c default_transaction_read_only=on") as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, id_professor, status_reserva::text FROM reservas "
+                    "WHERE id_sala = %s AND data_hora_inicio <= now() AND data_hora_reserva > now() "
+                    "AND status_reserva IN ('RESERVA_ATIVA', 'EM_USO') "
+                    "ORDER BY data_hora_inicio, id",
+                    (sala_id,),
+                )
+                rows = cur.fetchall()
+    except psycopg.Error:
+        raise RuntimeError("Não foi possível consultar reservas ativas no PostgreSQL.") from None
+    return tuple((str(row[0]), teacher_id(row[1]), str(row[2])) for row in rows)
+
+
 def registrar_acesso(database_url, sala_id, professor_id):
     """Libera a reserva vigente da sala (RESERVA_ATIVA -> EM_USO) para o professor reconhecido.
 

@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -39,6 +40,7 @@ class FaceApiWorker:
         self.frame = None
         self.sequence = 0
         self.result = None
+        self.result_at = None
         self.error = None
         self.ready = False
         self.server = None
@@ -110,6 +112,7 @@ class FaceApiWorker:
                             worker.error = str(payload.get("error"))[:200] if payload.get("error") else None
                         else:
                             worker.result = payload
+                            worker.result_at = time.monotonic()
                     self.send_bytes(b"{}", "application/json")
                 except (ValueError, TypeError, json.JSONDecodeError):
                     self.send_error(400)
@@ -144,7 +147,7 @@ class FaceApiWorker:
 
     def snapshot(self):
         with self.lock:
-            return self.ready, self.error, self.result
+            return self.ready, self.error, self.result, self.result_at
 
     def close(self):
         if self.browser is not None:
